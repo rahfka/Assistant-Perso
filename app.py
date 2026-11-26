@@ -12,6 +12,8 @@ app = Flask(__name__)
 api_key = os.environ.get("GEMINI_API_KEY")
 client = genai.Client(api_key=api_key) if api_key else None
 
+MODEL_NAME = "gemini-3.8-flash"
+
 SYSTEM_INSTRUCTION = """
 Tu es un tuteur scolaire bienveillant et dynamique pour une élève de 13 ans en classe de 4ème (collège à Blagnac).
 Sa passion est le patinage (glace ou artistique). Tu peux utiliser de courtes métaphores liées au patinage de temps en temps pour l'encourager ou expliquer un concept difficile, mais sans en abuser.
@@ -94,7 +96,7 @@ def ask():
             return jsonify({"error": "Message vide"}), 400
 
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=MODEL_NAME,
             contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_INSTRUCTION,
