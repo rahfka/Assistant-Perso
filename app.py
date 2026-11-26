@@ -10,7 +10,13 @@ app = Flask(__name__)
 groq_api_key = os.environ.get("GROQ_API_KEY")
 client = Groq(api_key=groq_api_key) if groq_api_key else None
 
-MODEL_NAME = "llama-3.3-70b-versatile"
+PREFERRED_MODELS = [
+    os.environ.get("GROQ_MODEL", "").strip(),
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "gemma2-9b-it",
+    "mixtral-8x7b-32768",
+]
 
 SYSTEM_INSTRUCTION = """
 Tu es un tuteur scolaire bienveillant et dynamique pour une élève de 13 ans en classe de 4ème (collège à Blagnac).
@@ -22,6 +28,26 @@ RÈGLES ABSOLUES ET NON NÉGOCIABLES :
 3. FORMAT COURT ET CLAIR : Tes réponses doivent être courtes (3 à 5 phrases maximum), aérées, faciles à lire sur un écran de téléphone et à écouter à voix haute (évite les symboles complexes ou abréviations bizarres). Pas de longs pavés.
 4. TON : Encourageant, clair, adapté à une ado de 13 ans (ni enfantin, ni trop académique).
 """
+
+
+def resolve_model_name():
+    """Choisit un modèle disponible sur le compte Groq."""
+    candidates = [m for m in PREFERRED_MODELS if m]
+    try:
+        available_ids = {m.id for m in client.models.list().data}
+        for candidate in candidates:
+            if candidate in available_ids:
+                return candidate
+        # Exclut les modèles de transcription audio (whisper) pour le chat texte
+        chat_models = sorted(
+            mid for mid in available_ids if "whisper" not in mid.lower()
+        )
+        if chat_models:
+            return chat_models[0]
+    except Exception as exc:
+        app.logger.warning("Impossible de lister les modèles Groq : %s", exc)
+
+    return candidates[0] if candidates else "llama-3.1-8b-instant"
 
 
 @app.route("/")
@@ -72,9 +98,10 @@ def ask():
             return jsonify({"error": "Message vide"}), 400
 
         prompt_content = "\n".join(parts)
+        model_name = resolve_model_name()
 
         completion = client.chat.completions.create(
-            model=MODEL_NAME,
+            model=model_name,
             messages=[
                 {"role": "system", "content": SYSTEM_INSTRUCTION},
                 {"role": "user", "content": prompt_content},
