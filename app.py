@@ -1,13 +1,16 @@
+import logging
 import os
 import tempfile
 from flask import Flask, render_template, request, jsonify
 from google import genai
 from google.genai import types
 
+logging.basicConfig(level=logging.INFO)
 app = Flask(__name__)
 
 # Récupération de la clé API depuis les variables d'environnement Render
-client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+api_key = os.environ.get("GEMINI_API_KEY")
+client = genai.Client(api_key=api_key) if api_key else None
 
 SYSTEM_INSTRUCTION = """
 Tu es un tuteur scolaire bienveillant et dynamique pour une élève de 13 ans en classe de 4ème (collège à Blagnac).
@@ -50,6 +53,9 @@ def upload_temp_file(file_storage, suffix):
 @app.route("/ask", methods=["POST"])
 def ask():
     try:
+        if client is None or not os.environ.get("GEMINI_API_KEY"):
+            return jsonify({"error": "Clé GEMINI_API_KEY manquante sur le serveur."}), 500
+
         history = request.form.get("history", "").strip()
         user_text = request.form.get("text", "").strip()
         audio_file = request.files.get("audio")
@@ -93,13 +99,19 @@ def ask():
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_INSTRUCTION,
                 temperature=0.4,
-                max_output_tokens=300,
+                max_output_tokens=500,
+                thinking_config=types.ThinkingConfig(thinking_budget=0),
             ),
         )
 
-        return jsonify({"reply": response.text})
+        reply_text = (response.text or "").strip()
+        if not reply_text:
+            return jsonify({"error": "Réponse vide générée par le modèle."}), 500
+
+        return jsonify({"reply": reply_text})
 
     except Exception as e:
+        app.logger.exception("Erreur lors de l'appel à /ask")
         return jsonify({"error": f"Erreur technique : {str(e)}"}), 500
 
 
