@@ -299,10 +299,11 @@
             const res = await fetch('/ask', { method: 'POST', body: formData });
             const data = await res.json();
             removeTyping();
-            if (data.reply) {
+            if (res.ok && data.reply) {
                 addMessage(data.reply, 'bot');
             } else {
-                addMessage("Oups, petit souci technique. Réessaie !", 'bot');
+                const detail = data.error ? ` (${data.error})` : '';
+                addMessage(`Oups, petit souci technique${detail}. Réessaie !`, 'bot');
             }
         } catch (e) {
             removeTyping();
