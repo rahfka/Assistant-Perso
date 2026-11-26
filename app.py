@@ -1,18 +1,16 @@
 import logging
 import os
-import tempfile
 from flask import Flask, render_template, request, jsonify
-from google import genai
-from google.genai import types
+from groq import Groq
 
 logging.basicConfig(level=logging.INFO)
 app = Flask(__name__)
 
-# Récupération de la clé API depuis les variables d'environnement Render
-api_key = os.environ.get("GEMINI_API_KEY")
-client = genai.Client(api_key=api_key) if api_key else None
+# Récupération de la clé API Groq depuis les variables d'environnement Render
+groq_api_key = os.environ.get("GROQ_API_KEY")
+client = Groq(api_key=groq_api_key) if groq_api_key else None
 
-MODEL_NAME = "gemini-3.8-flash"
+MODEL_NAME = "llama-3.3-70b-versatile"
 
 SYSTEM_INSTRUCTION = """
 Tu es un tuteur scolaire bienveillant et dynamique pour une élève de 13 ans en classe de 4ème (collège à Blagnac).
@@ -41,79 +39,58 @@ def sw():
     return app.send_static_file("sw.js")
 
 
-def upload_temp_file(file_storage, suffix):
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        file_storage.save(tmp.name)
-        tmp_path = tmp.name
-    try:
-        return client.files.upload(file=tmp_path)
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-
-
 @app.route("/ask", methods=["POST"])
 def ask():
     try:
-        if client is None or not os.environ.get("GEMINI_API_KEY"):
-            return jsonify({"error": "Clé GEMINI_API_KEY manquante sur le serveur."}), 500
+        if client is None or not os.environ.get("GROQ_API_KEY"):
+            return jsonify({"error": "Clé GROQ_API_KEY manquante sur le serveur."}), 500
 
         history = request.form.get("history", "").strip()
         user_text = request.form.get("text", "").strip()
         audio_file = request.files.get("audio")
         image_file = request.files.get("image")
 
-        contents = []
-
+        parts = []
         if history:
-            contents.append(f"Contexte récent de la conversation :\n{history}\n---")
-
-        if image_file:
-            ext = os.path.splitext(image_file.filename or "")[1] or ".jpg"
-            uploaded_image = upload_temp_file(image_file, ext)
-            contents.append(uploaded_image)
-
-        if audio_file:
-            ext = os.path.splitext(audio_file.filename or "")[1] or ".webm"
-            uploaded_audio = upload_temp_file(audio_file, ext)
-            contents.append(uploaded_audio)
+            parts.append(f"Contexte récent de la conversation :\n{history}\n---")
 
         if user_text:
-            contents.append(user_text)
+            parts.append(user_text)
         elif audio_file and image_file:
-            contents.append(
-                "Écoute le message vocal et regarde l'image d'énoncé. Guide l'élève étape par étape sans jamais donner la réponse finale."
+            parts.append(
+                "L'élève a envoyé un message vocal et une photo d'énoncé, mais l'analyse directe de fichier n'est pas active sur ce modèle. Dis-lui gentiment de recopier ou résumer l'énoncé et sa question."
             )
         elif audio_file:
-            contents.append(
-                "Écoute cette question vocale de l'élève et réponds-lui en respectant strictement tes règles."
+            parts.append(
+                "L'élève a envoyé un message vocal, mais la transcription audio n'est pas active sur ce modèle. Demande-lui gentiment d'écrire sa question en quelques mots."
             )
         elif image_file:
-            contents.append(
-                "Voici la photo de son exercice ou de son cours. Identifie le problème et pose-lui une première question simple pour l'aider à démarrer, sans donner la réponse."
+            parts.append(
+                "L'élève a envoyé une photo d'énoncé, mais la lecture d'image n'est pas active sur ce modèle. Demande-lui gentiment de recopier l'énoncé ou d'expliquer où elle bloque."
             )
         else:
             return jsonify({"error": "Message vide"}), 400
 
-        response = client.models.generate_content(
+        prompt_content = "\n".join(parts)
+
+        completion = client.chat.completions.create(
             model=MODEL_NAME,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_INSTRUCTION,
-                temperature=0.4,
-                max_output_tokens=500,
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
-            ),
+            messages=[
+                {"role": "system", "content": SYSTEM_INSTRUCTION},
+                {"role": "user", "content": prompt_content},
+            ],
+            temperature=0.4,
+            max_tokens=400,
         )
 
-        reply_text = (response.text or "").strip()
+        reply_text = (completion.choices[0].message.content or "").strip()
         if not reply_text:
-            return jsonify({"error": "Réponse vide générée par le modèle."}), 500
+            return jsonify({"error": "Réponse vide générée par Groq."}), 500
 
         return jsonify({"reply": reply_text})
 
     except Exception as e:
-        app.logger.exception("Erreur lors de l'appel à /ask")
+        app.logger.exception("Erreur lors de l'appel à /ask avec Groq")
         return jsonify({"error": f"Erreur technique : {str(e)}"}), 500
 
 
