@@ -56,6 +56,16 @@ def resolve_model_name():
 
     return candidates[0] if candidates else "llama-3.1-8b-instant"
 
+from flask import Flask, Response
+
+app = Flask(__name__)
+
+# Gardez vos routes existantes ci-dessous ou au-dessus...
+
+@app.route("/health")
+def health():
+    return Response("OK", status=200, mimetype="text/plain")
+
 
 @app.route("/")
 def index():
