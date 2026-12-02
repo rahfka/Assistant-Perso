@@ -1,5 +1,5 @@
-const CACHE_NAME = 'assistant-perso-v2';
-const BASE_PATH = '/';
+const CACHE_NAME = 'assistant-perso-v3';
+const BASE_PATH = '/Assistant-Perso/';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -24,7 +24,6 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
-
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
 
