@@ -1,15 +1,19 @@
 import logging
 import os
 import re
-from flask import Flask, render_template, request, jsonify
+import threading
+from datetime import datetime, timezone
+from flask import Flask, Response, render_template, request, jsonify
 from groq import Groq
+import requests
 
 logging.basicConfig(level=logging.INFO)
 app = Flask(__name__)
 
-# Récupération de la clé API Groq depuis les variables d'environnement Render
-groq_api_key = os.environ.get("GROQ_API_KEY")
-client = Groq(api_key=groq_api_key) if groq_api_key else None
+# Orchestration BrainBot
+BRAINBOT_URL = os.environ.get("BRAINBOT_URL", "").strip().rstrip("/")
+ORCHESTRATOR_SECRET = os.environ.get("ORCHESTRATOR_SECRET", "").strip()
+BRAINBOT_BOT_KEY = os.environ.get("BRAINBOT_BOT_KEY", "assistant_perso").strip()
 
 PREFERRED_MODELS = [
     os.environ.get("GROQ_MODEL", "").strip(),
@@ -28,6 +32,78 @@ RÈGLES ABSOLUES :
 4. TON : Encourageant, clair et respectueux, adapté à une collégienne de 13 ans.
 """
 
+_cached_groq_key: str | None = None
+
+
+def _brainbot_headers() -> dict:
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if ORCHESTRATOR_SECRET:
+        headers["Authorization"] = f"Bearer {ORCHESTRATOR_SECRET}"
+        headers["X-Orchestrator-Secret"] = ORCHESTRATOR_SECRET
+    return headers
+
+
+def get_groq_api_key() -> str:
+    """Récupère la clé Groq depuis BrainBot en priorité, puis depuis l'environnement."""
+    global _cached_groq_key
+    if BRAINBOT_URL:
+        try:
+            resp = requests.get(
+                f"{BRAINBOT_URL}/api/bots/request-key",
+                params={"provider": "groq", "bot": BRAINBOT_BOT_KEY},
+                headers=_brainbot_headers(),
+                timeout=8,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("status") == "ok" and data.get("key"):
+                    _cached_groq_key = str(data["key"]).strip()
+                    return _cached_groq_key
+        except Exception as exc:
+            app.logger.warning("Impossible de récupérer la clé Groq depuis BrainBot : %s", exc)
+
+    env_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if env_key:
+        _cached_groq_key = env_key
+        return env_key
+    return _cached_groq_key or ""
+
+
+def get_groq_client() -> Groq | None:
+    api_key = get_groq_api_key()
+    if not api_key:
+        return None
+    return Groq(api_key=api_key)
+
+
+def report_to_brainbot(event_type: str, summary: str, status: str = "ok", details: dict | None = None):
+    """Envoie un événement en arrière-plan vers BrainBot sans ralentir la réponse à l'élève."""
+    if not BRAINBOT_URL:
+        return
+
+    payload = {
+        "bot": BRAINBOT_BOT_KEY,
+        "status": status,
+        "type": event_type,
+        "summary": summary,
+        "message": summary,
+        "details": details or {},
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+    def _send():
+        try:
+            requests.post(
+                f"{BRAINBOT_URL}/api/bots/{BRAINBOT_BOT_KEY}/event",
+                json=payload,
+                headers=_brainbot_headers(),
+                timeout=8,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_send, daemon=True).start()
+
 
 def clean_reply(text: str) -> str:
     """Nettoie les espaces superflus et uniformise la réponse."""
@@ -36,11 +112,11 @@ def clean_reply(text: str) -> str:
     return cleaned
 
 
-def resolve_model_name():
+def resolve_model_name(groq_client: Groq) -> str:
     """Choisit un modèle disponible sur le compte Groq en priorisant les modèles stables."""
     candidates = [m for m in PREFERRED_MODELS if m]
     try:
-        available_ids = {m.id for m in client.models.list().data}
+        available_ids = {m.id for m in groq_client.models.list().data}
         for candidate in candidates:
             if candidate in available_ids:
                 return candidate
@@ -56,11 +132,6 @@ def resolve_model_name():
 
     return candidates[0] if candidates else "llama-3.1-8b-instant"
 
-from flask import Flask, Response
-
-app = Flask(__name__)
-
-# Gardez vos routes existantes ci-dessous ou au-dessus...
 
 @app.route("/health")
 def health():
@@ -85,8 +156,10 @@ def sw():
 @app.route("/ask", methods=["POST"])
 def ask():
     try:
-        if client is None or not os.environ.get("GROQ_API_KEY"):
-            return jsonify({"error": "Clé GROQ_API_KEY manquante sur le serveur."}), 500
+        groq_client = get_groq_client()
+        if groq_client is None:
+            report_to_brainbot("missing_api_key", "Clé GROQ_API_KEY manquante pour AssistantPerso.", status="error")
+            return jsonify({"error": "Clé GROQ_API_KEY manquante (BrainBot ou serveur)."}), 500
 
         history = request.form.get("history", "").strip()
         user_text = request.form.get("text", "").strip()
@@ -94,20 +167,24 @@ def ask():
         image_file = request.files.get("image")
 
         parts = []
+        input_mode = "text"
         if history:
             parts.append(f"Contexte récent de la conversation :\n{history}\n---")
 
         if user_text:
             parts.append(user_text)
         elif audio_file and image_file:
+            input_mode = "audio+image"
             parts.append(
                 "L'élève a envoyé un message vocal et une photo d'énoncé, mais l'analyse directe de fichier n'est pas active. Demande-lui gentiment de recopier l'énoncé et sa question."
             )
         elif audio_file:
+            input_mode = "audio"
             parts.append(
                 "L'élève a envoyé un message vocal, mais la transcription audio n'est pas active. Demande-lui gentiment d'écrire sa question en quelques mots."
             )
         elif image_file:
+            input_mode = "image"
             parts.append(
                 "L'élève a envoyé une photo d'énoncé, mais la lecture d'image n'est pas active. Demande-lui gentiment de recopier l'énoncé ou d'indiquer où elle bloque."
             )
@@ -115,10 +192,10 @@ def ask():
             return jsonify({"error": "Message vide"}), 400
 
         prompt_content = "\n".join(parts)
-        model_name = resolve_model_name()
+        model_name = resolve_model_name(groq_client)
         app.logger.info("Modèle Groq utilisé : %s", model_name)
 
-        completion = client.chat.completions.create(
+        completion = groq_client.chat.completions.create(
             model=model_name,
             messages=[
                 {"role": "system", "content": SYSTEM_INSTRUCTION},
@@ -130,12 +207,24 @@ def ask():
 
         reply_text = clean_reply(completion.choices[0].message.content or "")
         if not reply_text:
+            report_to_brainbot("empty_reply", "Réponse vide générée par Groq sur /ask.", status="warning")
             return jsonify({"error": "Réponse vide générée par Groq."}), 500
+
+        report_to_brainbot(
+            "homework_help",
+            f"Session devoirs traitée ({input_mode}, modèle {model_name}).",
+            details={
+                "input_mode": input_mode,
+                "model": model_name,
+                "prompt_preview": user_text[:120] if user_text else f"[{input_mode}]",
+            },
+        )
 
         return jsonify({"reply": reply_text})
 
     except Exception as e:
         app.logger.exception("Erreur lors de l'appel à /ask avec Groq")
+        report_to_brainbot("ask_error", f"Erreur sur /ask : {e}", status="error")
         return jsonify({"error": f"Erreur technique : {str(e)}"}), 500
 
 
