@@ -88,7 +88,6 @@
 <header>
     <h1>⛸️ GPT+++</h1>
     <div class="header-actions">
-        <button id="key-btn" class="header-btn" onclick="configureGroqKey()">🔑 Clé</button>
         <button id="tts-toggle" class="header-btn active" onclick="toggleAutoSpeak()">🔊 Voix ON</button>
         <button id="clear-btn" class="header-btn" onclick="clearChat()">Nouvel exo</button>
     </div>
@@ -113,9 +112,10 @@
 </div>
 
 <script>
+    const DEFAULT_BRAINBOT_URL = 'https://brainbot-4wcm.onrender.com';
+    const BRAINBOT_BOT_KEY = 'assistant_perso';
     const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
     const GROQ_MODEL = 'llama-3.3-70b-versatile';
-    const STORAGE_KEY = 'assistant_perso_groq_key';
 
     const SYSTEM_INSTRUCTION = `Tu es un tuteur scolaire bienveillant et sérieux pour une élève de 13 ans en classe de 4ème (collège à Blagnac).
 Elle aime le patinage, mais tu n'utilises une référence au patinage que si elle vient naturellement et en français irréprochable (jamais de phrase forcée ou maladroite).
@@ -133,7 +133,6 @@ RÈGLES ABSOLUES :
     const photoPreviewBar = document.getElementById('photo-preview-bar');
     const photoPreviewThumb = document.getElementById('photo-preview-thumb');
     const ttsToggleBtn = document.getElementById('tts-toggle');
-    const keyBtn = document.getElementById('key-btn');
 
     let conversationHistory = [];
     let selectedPhotoFile = null;
@@ -142,32 +141,59 @@ RÈGLES ABSOLUES :
     let audioChunks = [];
     let isRecording = false;
     let autoSpeak = true;
+    let cachedGroqKey = '';
 
-    function getGroqKey() {
-        return (localStorage.getItem(STORAGE_KEY) || '').trim();
+    function getBrainBotUrl() {
+        const params = new URLSearchParams(window.location.search);
+        const fromUrl = (params.get('brainbot') || '').trim();
+        const base = fromUrl || DEFAULT_BRAINBOT_URL.trim();
+        if (!base || base === 'TON_URL_BRAINBOT') return '';
+        return base.replace(/\/+$/, '');
     }
 
-    function updateKeyButtonState() {
-        if (getGroqKey()) {
-            keyBtn.classList.add('active');
-            keyBtn.title = 'Clé Groq enregistrée sur cet appareil';
-        } else {
-            keyBtn.classList.remove('active');
-            keyBtn.title = 'Configurer la clé Groq';
+    async function fetchGroqKeyFromBrainBot() {
+        if (cachedGroqKey) return cachedGroqKey;
+        const brainbotUrl = getBrainBotUrl();
+        if (!brainbotUrl) return '';
+
+        try {
+            const url = `${brainbotUrl}/api/bots/request-key?provider=groq&bot=${encodeURIComponent(BRAINBOT_BOT_KEY)}`;
+            const res = await fetch(url, {
+                method: 'GET',
+                headers: { 'Accept': 'application/json' }
+            });
+            if (!res.ok) return '';
+            const data = await res.json().catch(() => ({}));
+            if (data && data.status === 'ok' && data.key) {
+                cachedGroqKey = String(data.key).trim();
+                return cachedGroqKey;
+            }
+        } catch (e) {
+            return '';
         }
+        return '';
     }
 
-    function configureGroqKey() {
-        const current = getGroqKey();
-        const entered = prompt('Entre la clé API Groq (gsk_...) pour cet appareil :', current);
-        if (entered === null) return;
-        const trimmed = entered.trim();
-        if (trimmed) {
-            localStorage.setItem(STORAGE_KEY, trimmed);
-        } else {
-            localStorage.removeItem(STORAGE_KEY);
-        }
-        updateKeyButtonState();
+    function reportEventToBrainBot(eventType, summary, status = 'ok', details = {}) {
+        const brainbotUrl = getBrainBotUrl();
+        if (!brainbotUrl) return;
+
+        fetch(`${brainbotUrl}/api/bots/${encodeURIComponent(BRAINBOT_BOT_KEY)}/event`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Accept': 'application/json'
+            },
+            body: JSON.stringify({
+                bot: BRAINBOT_BOT_KEY,
+                status,
+                type: eventType,
+                summary,
+                message: summary,
+                details,
+                timestamp: new Date().toISOString()
+            })
+        }).catch(() => {});
     }
 
     function cleanTextForSpeech(text) {
@@ -349,19 +375,17 @@ RÈGLES ABSOLUES :
     }
 
     async function sendToGroq({ text, hasAudio, hasImage }) {
-        let apiKey = getGroqKey();
+        const apiKey = await fetchGroqKeyFromBrainBot();
         if (!apiKey) {
-            configureGroqKey();
-            apiKey = getGroqKey();
-        }
-        if (!apiKey) {
-            addMessage("Ajoute d'abord la clé Groq avec le bouton 🔑 Clé en haut.", 'bot');
+            reportEventToBrainBot('missing_api_key', 'Clé Groq non récupérée depuis BrainBot sur GitHub Pages.', 'error');
+            addMessage("Connexion à BrainBot impossible pour récupérer la clé Groq. Vérifie l'URL BrainBot et l'accès CORS.", 'bot');
             return;
         }
 
         const promptContent = buildPromptContent({ text, hasAudio, hasImage });
         if (!promptContent) return;
 
+        const inputMode = text ? 'text' : (hasAudio && hasImage ? 'audio+image' : (hasAudio ? 'audio' : 'image'));
         showTyping();
         try {
             const res = await fetch(GROQ_API_URL, {
@@ -391,12 +415,18 @@ RÈGLES ABSOLUES :
 
             if (res.ok && reply) {
                 addMessage(reply, 'bot');
+                reportEventToBrainBot('homework_help', `Session devoirs traitée (${inputMode}).`, 'ok', {
+                    input_mode: inputMode,
+                    model: GROQ_MODEL
+                });
             } else {
                 const errMsg = data && data.error && data.error.message ? ` (${data.error.message})` : '';
+                reportEventToBrainBot('ask_error', `Erreur Groq${errMsg}`, 'error');
                 addMessage(`Oups, petit souci technique${errMsg}. Réessaie !`, 'bot');
             }
         } catch (e) {
             removeTyping();
+            reportEventToBrainBot('ask_error', `Erreur réseau Groq : ${e.message}`, 'error');
             addMessage("Erreur de connexion à l'API Groq.", 'bot');
         }
     }
@@ -408,7 +438,7 @@ RÈGLES ABSOLUES :
         chatBox.innerHTML = '<div class="msg bot">Nouvel exercice ! Dis-moi sur quoi tu travailles.</div>';
     }
 
-    updateKeyButtonState();
+    fetchGroqKeyFromBrainBot();
 
     if ('serviceWorker' in navigator) {
         navigator.serviceWorker.register('sw.js').catch(() => {});
