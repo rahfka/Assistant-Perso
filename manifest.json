@@ -1,8 +1,8 @@
 {
   "name": "Coach GPT+++",
   "short_name": "Coach",
-  "start_url": "/",
-  "scope": "/",
+  "start_url": "/Assistant-Perso/",
+  "scope": "/Assistant-Perso/",
   "display": "standalone",
   "background_color": "#0f172a",
   "theme_color": "#0f172a",
