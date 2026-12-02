@@ -1,7 +1,8 @@
 {
   "name": "Coach Devoirs 4ème",
   "short_name": "Devoirs 4e",
-  "start_url": "/",
+  "start_url": "/Assistant-Perso/",
+  "scope": "/Assistant-Perso/",
   "display": "standalone",
   "background_color": "#0f172a",
   "theme_color": "#0f172a",
