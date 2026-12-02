@@ -1,0 +1,35 @@
+name: AssistantPerso CI
+
+on:
+  schedule:
+    - cron: "0 16 * * 1-5" # 17h UTC+1 (heure des devoirs en semaine), modifiable à volonté
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "Question / exercice de test optionnel (4ème)"
+        required: false
+        default: ""
+
+jobs:
+  run-assistant:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout du dépôt
+        uses: actions/checkout@v4
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Installer les dépendances
+        run: pip install flask groq requests
+
+      - name: Exécuter AssistantPerso
+        env:
+          BRAINBOT_URL: ${{ secrets.BRAINBOT_URL }}
+          ORCHESTRATOR_SECRET: ${{ secrets.ORCHESTRATOR_SECRET }}
+          BRAINBOT_BOT_KEY: assistant_perso
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          ASSISTANT_CI_PROMPT: ${{ github.event.inputs.prompt }}
+        run: python worker_ci.py
