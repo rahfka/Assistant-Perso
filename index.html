@@ -114,7 +114,8 @@
 <script>
     const DEFAULT_BRAINBOT_URL = 'https://brainbot-4wcm.onrender.com';
     const BRAINBOT_BOT_KEY = 'assistant_perso';
-    const BRAINBOT_API_URL = "https://<ton-service-brainbot>.onrender.com/api/assistant-perso/ask";
+    const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
+    const GROQ_MODEL = 'llama-3.3-70b-versatile';
 
     const SYSTEM_INSTRUCTION = `Tu es un tuteur scolaire bienveillant et sérieux pour une élève de 13 ans en classe de 4ème (collège à Blagnac).
 Elle aime le patinage, mais tu n'utilises une référence au patinage que si elle vient naturellement et en français irréprochable (jamais de phrase forcée ou maladroite).
@@ -145,9 +146,41 @@ RÈGLES ABSOLUES :
     function getBrainBotUrl() {
         const params = new URLSearchParams(window.location.search);
         const fromUrl = (params.get('brainbot') || '').trim();
-        const base = fromUrl || DEFAULT_BRAINBOT_URL.trim();
-        if (!base || base === 'TON_URL_BRAINBOT') return '';
+        const fromStorage = (localStorage.getItem('brainbot_url') || '').trim();
+        const base = fromUrl || fromStorage || DEFAULT_BRAINBOT_URL.trim();
+        if (fromUrl) {
+            try { localStorage.setItem('brainbot_url', fromUrl); } catch (_) {}
+        }
+        if (!base || base === 'TON_URL_BRAINBOT' || base.includes('<ton-service-brainbot>')) return '';
         return base.replace(/\/+$/, '');
+    }
+
+    function getOrchestratorSecret() {
+        const params = new URLSearchParams(window.location.search);
+        const fromUrl = (params.get('secret') || params.get('token') || '').trim();
+        if (fromUrl) {
+            try { localStorage.setItem('brainbot_secret', fromUrl); } catch (_) {}
+            return fromUrl;
+        }
+        try {
+            return (localStorage.getItem('brainbot_secret') || '').trim();
+        } catch (_) {
+            return '';
+        }
+    }
+
+    function buildBrainBotHeaders() {
+        const headers = {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json'
+        };
+        const secret = getOrchestratorSecret();
+        if (secret) {
+            headers['X-Orchestrator-Secret'] = secret;
+            headers['X-Brain-Token'] = secret;
+            headers['Authorization'] = `Bearer ${secret}`;
+        }
+        return headers;
     }
 
     async function fetchGroqKeyFromBrainBot() {
@@ -159,7 +192,7 @@ RÈGLES ABSOLUES :
             const url = `${brainbotUrl}/api/bots/request-key?provider=groq&bot=${encodeURIComponent(BRAINBOT_BOT_KEY)}`;
             const res = await fetch(url, {
                 method: 'GET',
-                headers: { 'Accept': 'application/json' }
+                headers: buildBrainBotHeaders()
             });
             if (!res.ok) return '';
             const data = await res.json().catch(() => ({}));
@@ -179,10 +212,7 @@ RÈGLES ABSOLUES :
 
         fetch(`${brainbotUrl}/api/bots/${encodeURIComponent(BRAINBOT_BOT_KEY)}/event`, {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Accept': 'application/json'
-            },
+            headers: buildBrainBotHeaders(),
             body: JSON.stringify({
                 bot: BRAINBOT_BOT_KEY,
                 status,
