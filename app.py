@@ -21,6 +21,23 @@ PREFERRED_MODELS = [
     "llama-3.1-8b-instant",
 ]
 
+# Ordre de priorité des fournisseurs : Groq d'abord, puis alternatives récupérées via BrainBot
+PROVIDER_ORDER = [
+    p.strip().lower()
+    for p in os.environ.get(
+        "LLM_PROVIDERS", "groq,openai,mistral,openrouter,deepseek,together,gemini"
+    ).split(",")
+    if p.strip()
+]
+
+OPENAI_COMPATIBLE_ENDPOINTS = {
+    "openai": ("https://api.openai.com/v1/chat/completions", "gpt-4o-mini"),
+    "mistral": ("https://api.mistral.ai/v1/chat/completions", "open-mistral-nemo"),
+    "openrouter": ("https://openrouter.ai/api/v1/chat/completions", "meta-llama/llama-3.3-70b-instruct:free"),
+    "deepseek": ("https://api.deepseek.com/chat/completions", "deepseek-chat"),
+    "together": ("https://api.together.xyz/v1/chat/completions", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+}
+
 SYSTEM_INSTRUCTION = """
 Tu es un tuteur scolaire bienveillant et sérieux pour une élève de 13 ans en classe de 4ème (collège à Blagnac).
 Elle aime le patinage, mais tu n'utilises une référence au patinage que si elle vient naturellement et en français irréprochable (jamais de phrase forcée ou maladroite).
@@ -32,7 +49,7 @@ RÈGLES ABSOLUES :
 4. TON : Encourageant, clair et respectueux, adapté à une collégienne de 13 ans.
 """
 
-_cached_groq_key: str | None = None
+_key_cache: dict[str, str] = {}
 
 
 def _brainbot_headers() -> dict:
@@ -43,37 +60,195 @@ def _brainbot_headers() -> dict:
     return headers
 
 
-def get_groq_api_key() -> str:
-    """Récupère la clé Groq depuis BrainBot en priorité, puis depuis l'environnement."""
-    global _cached_groq_key
+def _extract_key_from_payload(data: dict) -> str:
+    for field in ("key", "api_key", "value", "secret", "token"):
+        val = data.get(field)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def fetch_provider_key(provider: str) -> str:
+    """Récupère une clé pour `provider` depuis BrainBot (avec retry), puis depuis l'environnement."""
+    provider = provider.strip().lower()
+
     if BRAINBOT_URL:
+        for attempt in range(1, 3):
+            try:
+                resp = requests.get(
+                    f"{BRAINBOT_URL}/api/bots/request-key",
+                    params={"provider": provider, "bot": BRAINBOT_BOT_KEY},
+                    headers=_brainbot_headers(),
+                    timeout=12,
+                )
+                if resp.status_code == 200:
+                    data = resp.json() if resp.content else {}
+                    key = _extract_key_from_payload(data)
+                    if key:
+                        _key_cache[provider] = key
+                        return key
+                    app.logger.warning(
+                        "BrainBot 200 mais clé absente pour %s : %s", provider, list(data.keys())
+                    )
+                    break
+                app.logger.warning(
+                    "BrainBot a répondu %s pour %s (essai %d) : %s",
+                    resp.status_code,
+                    provider,
+                    attempt,
+                    resp.text[:200],
+                )
+                if resp.status_code in (401, 403, 404):
+                    break
+            except Exception as exc:
+                app.logger.warning(
+                    "Erreur réseau BrainBot (%s, essai %d) : %s", provider, attempt, exc
+                )
+
+    env_candidates = [
+        f"{provider.upper()}_API_KEY",
+        f"{provider.upper()}_KEY",
+    ]
+    for env_name in env_candidates:
+        env_val = os.environ.get(env_name, "").strip()
+        if env_val:
+            _key_cache[provider] = env_val
+            return env_val
+
+    return _key_cache.get(provider, "")
+
+
+def clean_reply(text: str) -> str:
+    """Nettoie les espaces superflus et uniformise la réponse."""
+    cleaned = re.sub(r"[ \t]+", " ", text or "").strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned
+
+
+def resolve_groq_model(groq_client: Groq) -> str:
+    candidates = [m for m in PREFERRED_MODELS if m]
+    try:
+        available_ids = {m.id for m in groq_client.models.list().data}
+        for candidate in candidates:
+            if candidate in available_ids:
+                return candidate
+        chat_models = sorted(
+            mid
+            for mid in available_ids
+            if "whisper" not in mid.lower() and "guard" not in mid.lower()
+        )
+        if chat_models:
+            return chat_models[0]
+    except Exception as exc:
+        app.logger.warning("Impossible de lister les modèles Groq : %s", exc)
+
+    return candidates[0] if candidates else "llama-3.1-8b-instant"
+
+
+def _call_groq(api_key: str, prompt_content: str) -> tuple[str, str]:
+    client = Groq(api_key=api_key)
+    model_name = resolve_groq_model(client)
+    completion = client.chat.completions.create(
+        model=model_name,
+        messages=[
+            {"role": "system", "content": SYSTEM_INSTRUCTION},
+            {"role": "user", "content": prompt_content},
+        ],
+        temperature=0.25,
+        max_tokens=300,
+    )
+    return clean_reply(completion.choices[0].message.content or ""), f"groq:{model_name}"
+
+
+def _call_gemini(api_key: str, prompt_content: str) -> tuple[str, str]:
+    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    resp = requests.post(
+        url,
+        params={"key": api_key},
+        json={
+            "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+            "contents": [{"parts": [{"text": prompt_content}]}],
+            "generationConfig": {"temperature": 0.25, "maxOutputTokens": 300},
+        },
+        timeout=25,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    text = (
+        data.get("candidates", [{}])[0]
+        .get("content", {})
+        .get("parts", [{}])[0]
+        .get("text", "")
+    )
+    return clean_reply(text), f"gemini:{model}"
+
+
+def _call_openai_compatible(provider: str, api_key: str, prompt_content: str) -> tuple[str, str]:
+    endpoint, default_model = OPENAI_COMPATIBLE_ENDPOINTS[provider]
+    model = os.environ.get(f"{provider.upper()}_MODEL", default_model).strip() or default_model
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if provider == "openrouter":
+        headers["HTTP-Referer"] = BRAINBOT_URL or "https://localhost"
+        headers["X-Title"] = "Assistant Perso"
+
+    resp = requests.post(
+        endpoint,
+        headers=headers,
+        json={
+            "model": model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_INSTRUCTION},
+                {"role": "user", "content": prompt_content},
+            ],
+            "temperature": 0.25,
+            "max_tokens": 300,
+        },
+        timeout=25,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    text = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+    return clean_reply(text), f"{provider}:{model}"
+
+
+def generate_tutor_reply(prompt_content: str) -> tuple[str, str, list[str]]:
+    """Essaie les fournisseurs configurés dans l'ordre jusqu'à obtenir une réponse valide."""
+    errors: list[str] = []
+    found_any_key = False
+
+    for provider in PROVIDER_ORDER:
+        api_key = fetch_provider_key(provider)
+        if not api_key:
+            continue
+        found_any_key = True
+
         try:
-            resp = requests.get(
-                f"{BRAINBOT_URL}/api/bots/request-key",
-                params={"provider": "groq", "bot": BRAINBOT_BOT_KEY},
-                headers=_brainbot_headers(),
-                timeout=8,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                if data.get("status") == "ok" and data.get("key"):
-                    _cached_groq_key = str(data["key"]).strip()
-                    return _cached_groq_key
+            if provider == "groq":
+                reply, used_model = _call_groq(api_key, prompt_content)
+            elif provider == "gemini":
+                reply, used_model = _call_gemini(api_key, prompt_content)
+            elif provider in OPENAI_COMPATIBLE_ENDPOINTS:
+                reply, used_model = _call_openai_compatible(provider, api_key, prompt_content)
+            else:
+                continue
+
+            if reply:
+                return reply, used_model, errors
+            errors.append(f"{provider}: réponse vide")
         except Exception as exc:
-            app.logger.warning("Impossible de récupérer la clé Groq depuis BrainBot : %s", exc)
+            app.logger.warning("Échec avec le fournisseur %s : %s", provider, exc)
+            errors.append(f"{provider}: {exc}")
 
-    env_key = os.environ.get("GROQ_API_KEY", "").strip()
-    if env_key:
-        _cached_groq_key = env_key
-        return env_key
-    return _cached_groq_key or ""
+    if not found_any_key:
+        raise RuntimeError(
+            "Aucune clé API disponible depuis BrainBot ou l'environnement (vérifiez BRAINBOT_URL, ORCHESTRATOR_SECRET et les clés enregistrées dans BrainBot)."
+        )
 
-
-def get_groq_client() -> Groq | None:
-    api_key = get_groq_api_key()
-    if not api_key:
-        return None
-    return Groq(api_key=api_key)
+    raise RuntimeError(f"Tous les fournisseurs ont échoué ({' | '.join(errors)}).")
 
 
 def report_to_brainbot(event_type: str, summary: str, status: str = "ok", details: dict | None = None):
@@ -105,34 +280,6 @@ def report_to_brainbot(event_type: str, summary: str, status: str = "ok", detail
     threading.Thread(target=_send, daemon=True).start()
 
 
-def clean_reply(text: str) -> str:
-    """Nettoie les espaces superflus et uniformise la réponse."""
-    cleaned = re.sub(r"[ \t]+", " ", text or "").strip()
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    return cleaned
-
-
-def resolve_model_name(groq_client: Groq) -> str:
-    """Choisit un modèle disponible sur le compte Groq en priorisant les modèles stables."""
-    candidates = [m for m in PREFERRED_MODELS if m]
-    try:
-        available_ids = {m.id for m in groq_client.models.list().data}
-        for candidate in candidates:
-            if candidate in available_ids:
-                return candidate
-        chat_models = sorted(
-            mid
-            for mid in available_ids
-            if "whisper" not in mid.lower() and "guard" not in mid.lower()
-        )
-        if chat_models:
-            return chat_models[0]
-    except Exception as exc:
-        app.logger.warning("Impossible de lister les modèles Groq : %s", exc)
-
-    return candidates[0] if candidates else "llama-3.1-8b-instant"
-
-
 @app.route("/health")
 def health():
     return Response("OK", status=200, mimetype="text/plain")
@@ -156,11 +303,6 @@ def sw():
 @app.route("/ask", methods=["POST"])
 def ask():
     try:
-        groq_client = get_groq_client()
-        if groq_client is None:
-            report_to_brainbot("missing_api_key", "Clé GROQ_API_KEY manquante pour AssistantPerso.", status="error")
-            return jsonify({"error": "Clé GROQ_API_KEY manquante (BrainBot ou serveur)."}), 500
-
         history = request.form.get("history", "").strip()
         user_text = request.form.get("text", "").strip()
         audio_file = request.files.get("audio")
@@ -192,38 +334,24 @@ def ask():
             return jsonify({"error": "Message vide"}), 400
 
         prompt_content = "\n".join(parts)
-        model_name = resolve_model_name(groq_client)
-        app.logger.info("Modèle Groq utilisé : %s", model_name)
-
-        completion = groq_client.chat.completions.create(
-            model=model_name,
-            messages=[
-                {"role": "system", "content": SYSTEM_INSTRUCTION},
-                {"role": "user", "content": prompt_content},
-            ],
-            temperature=0.25,
-            max_tokens=300,
-        )
-
-        reply_text = clean_reply(completion.choices[0].message.content or "")
-        if not reply_text:
-            report_to_brainbot("empty_reply", "Réponse vide générée par Groq sur /ask.", status="warning")
-            return jsonify({"error": "Réponse vide générée par Groq."}), 500
+        reply_text, model_used, fallback_errors = generate_tutor_reply(prompt_content)
+        app.logger.info("Réponse générée via %s", model_used)
 
         report_to_brainbot(
             "homework_help",
-            f"Session devoirs traitée ({input_mode}, modèle {model_name}).",
+            f"Session devoirs traitée ({input_mode}, {model_used}).",
             details={
                 "input_mode": input_mode,
-                "model": model_name,
+                "model": model_used,
                 "has_text": bool(user_text),
+                "fallbacks": fallback_errors,
             },
         )
 
-        return jsonify({"reply": reply_text})
+        return jsonify({"reply": reply_text, "provider": model_used})
 
     except Exception as e:
-        app.logger.exception("Erreur lors de l'appel à /ask avec Groq")
+        app.logger.exception("Erreur lors de l'appel à /ask")
         report_to_brainbot("ask_error", f"Erreur sur /ask : {e}", status="error")
         return jsonify({"error": f"Erreur technique : {str(e)}"}), 500
 
