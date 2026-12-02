@@ -216,7 +216,7 @@ def ask():
             details={
                 "input_mode": input_mode,
                 "model": model_name,
-                "prompt_preview": user_text[:120] if user_text else f"[{input_mode}]",
+                "has_text": bool(user_text),
             },
         )
 
