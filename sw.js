@@ -1,11 +1,12 @@
-const CACHE_NAME = 'assistant-perso-v3';
+const CACHE_NAME = 'assistant-perso-v4';
 const BASE_PATH = '/Assistant-Perso/';
+const INDEX_PATH = '/Assistant-Perso/index.html';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) =>
-      cache.addAll([BASE_PATH]).catch(() => {})
+      cache.addAll([BASE_PATH, INDEX_PATH]).catch(() => {})
     )
   );
 });
@@ -32,7 +33,7 @@ self.addEventListener('fetch', (event) => {
       const cached = await caches.match(event.request);
       if (cached) return cached;
       if (event.request.mode === 'navigate') {
-        return caches.match(BASE_PATH);
+        return (await caches.match(BASE_PATH)) || (await caches.match(INDEX_PATH));
       }
       return Response.error();
     })
