@@ -115,9 +115,10 @@
     const DEFAULT_BRAINBOT_URL = 'https://brainbot-4wcm.onrender.com';
     const BRAINBOT_BOT_KEY = 'assistant_perso';
 
-    // Prompt court, clair et rapide pour une élève de 4ème (13 ans)
-    const SYSTEM_INSTRUCTION = `Tuteur scolaire bienveillant pour une élève de 4ème (13 ans, collège à Blagnac).
+    // Prompt adapté aux fautes naturelles d'une collégienne de 13 ans (4ème)
+    const SYSTEM_INSTRUCTION = `Tuteur scolaire bienveillant pour une élève de 13 ans en classe de 4ème (collège à Blagnac).
 Règles :
+- Comprends naturellement les fautes d'orthographe, mots collés, abréviations ou fautes de frappe (ex: "t'esla" = "tu es là", "fraciton" = "fraction"). Ne lui fais JAMAIS de remarque ou de correction sur ses fautes, sauf si elle te demande explicitement de l'aide en orthographe ou dictée.
 - Aide uniquement sur les devoirs et le programme de 4ème ; recadre gentiment en 1 phrase si hors sujet.
 - Ne donne jamais la réponse finale : guide par méthode ou question simple.
 - Réponds en français clair et correct, en 2 à 3 phrases courtes maximum.
@@ -392,7 +393,7 @@ Règles :
         showTyping();
 
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 25000);
+        const timeoutId = setTimeout(() => controller.abort(), 45000);
 
         try {
             const res = await fetch(`${brainbotUrl}/api/assistant-perso/ask`, {
@@ -429,7 +430,7 @@ Règles :
             clearTimeout(timeoutId);
             removeTyping();
             if (e && e.name === 'AbortError') {
-                addMessage("La réponse a mis trop de temps (service en réveil ou occupé). Réessaie !", 'bot');
+                addMessage("BrainBot met du temps à répondre (réveil en cours). Réessaie dans quelques secondes !", 'bot');
             } else {
                 addMessage("Connexion à BrainBot impossible pour le moment.", 'bot');
             }
