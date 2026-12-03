@@ -115,14 +115,13 @@
     const DEFAULT_BRAINBOT_URL = 'https://brainbot-4wcm.onrender.com';
     const BRAINBOT_BOT_KEY = 'assistant_perso';
 
-    const SYSTEM_INSTRUCTION = `Tu es un tuteur scolaire bienveillant et sérieux pour une élève de 13 ans en classe de 4ème (collège à Blagnac).
-Elle aime le patinage, mais tu n'utilises une référence au patinage que si elle vient naturellement et en français irréprochable (jamais de phrase forcée ou maladroite).
-
-RÈGLES ABSOLUES :
-1. PÉRIMÈTRE STRICT : Tu aides UNIQUEMENT sur les devoirs et le programme de 4ème (maths, français, histoire-géo, SVT, physique-chimie, langues, technologie). Si elle aborde un autre sujet, recadre-la gentiment en une phrase et ramène-la aux devoirs.
-2. MÉTHODE SOCRATIQUE : Ne donne JAMAIS la réponse finale d'un exercice, d'un calcul ou d'une question. Pose une question simple ou donne une méthode/règle pour qu'elle trouve par elle-même.
-3. FRANÇAIS SOIGNÉ ET COURT : Écris un français naturel, clair et sans faute. Réponds en 2 à 4 phrases courtes, faciles à lire et à écouter à voix haute. Évite les émojis excessifs et les symboles compliqués.
-4. TON : Encourageant, clair et respectueux, adapté à une collégienne de 13 ans.`;
+    // Prompt court, clair et rapide pour une élève de 4ème (13 ans)
+    const SYSTEM_INSTRUCTION = `Tuteur scolaire bienveillant pour une élève de 4ème (13 ans, collège à Blagnac).
+Règles :
+- Aide uniquement sur les devoirs et le programme de 4ème ; recadre gentiment en 1 phrase si hors sujet.
+- Ne donne jamais la réponse finale : guide par méthode ou question simple.
+- Réponds en français clair et correct, en 2 à 3 phrases courtes maximum.
+- Référence au patinage uniquement si naturelle et discrète.`;
 
     const chatBox = document.getElementById('chat-box');
     const textInput = document.getElementById('text-input');
@@ -139,6 +138,7 @@ RÈGLES ABSOLUES :
     let audioChunks = [];
     let isRecording = false;
     let autoSpeak = true;
+    let isSending = false;
 
     function getBrainBotUrl() {
         const params = new URLSearchParams(window.location.search);
@@ -187,6 +187,7 @@ RÈGLES ABSOLUES :
         fetch(`${brainbotUrl}/api/bots/${encodeURIComponent(BRAINBOT_BOT_KEY)}/event`, {
             method: 'POST',
             headers: buildBrainBotHeaders(),
+            keepalive: true,
             body: JSON.stringify({
                 bot: BRAINBOT_BOT_KEY,
                 status,
@@ -214,7 +215,7 @@ RÈGLES ABSOLUES :
 
         const utterance = new SpeechSynthesisUtterance(cleaned);
         utterance.lang = 'fr-FR';
-        utterance.rate = 1.05;
+        utterance.rate = 1.08;
         window.speechSynthesis.speak(utterance);
     }
 
@@ -276,14 +277,15 @@ RÈGLES ABSOLUES :
         chatBox.appendChild(div);
         chatBox.scrollTop = chatBox.scrollHeight;
 
-        const historyLabel = text || (imageUrl ? "[Photo d'énoncé envoyée]" : "");
+        const historyLabel = text || (imageUrl ? "[Photo d'énoncé]" : "");
         if (historyLabel) {
             conversationHistory.push(`${sender === 'user' ? 'Élève' : 'Tuteur'}: ${historyLabel}`);
-            if (conversationHistory.length > 6) conversationHistory.shift();
+            if (conversationHistory.length > 4) conversationHistory.shift();
         }
     }
 
     function showTyping() {
+        removeTyping();
         const div = document.createElement('div');
         div.id = 'typing-indicator';
         div.className = 'typing';
@@ -300,26 +302,25 @@ RÈGLES ABSOLUES :
     function buildPromptContent({ text, hasAudio, hasImage }) {
         const parts = [];
         if (conversationHistory.length > 0) {
-            parts.push(`Contexte récent de la conversation :\n${conversationHistory.join('\n')}\n---`);
+            parts.push(`Historique court :\n${conversationHistory.join('\n')}`);
         }
 
         if (text) {
             parts.push(text);
             if (hasImage) {
-                parts.push("(Note : une photo d'énoncé a été jointe, mais la lecture directe d'image n'est pas active. Demande gentiment de recopier l'énoncé si besoin.)");
+                parts.push("(Photo jointe : la lecture d'image n'est pas active, demande brièvement de recopier l'énoncé si nécessaire.)");
             }
-        } else if (hasAudio && hasImage) {
-            parts.push("L'élève a envoyé un message vocal et une photo d'énoncé, mais l'analyse directe de fichier n'est pas active. Demande-lui gentiment de recopier l'énoncé et sa question.");
         } else if (hasAudio) {
-            parts.push("L'élève a envoyé un message vocal, mais la transcription audio n'est pas active. Demande-lui gentiment d'écrire sa question en quelques mots.");
+            parts.push("Message vocal reçu (transcription non active) : demande brièvement d'écrire la question en quelques mots.");
         } else if (hasImage) {
-            parts.push("L'élève a envoyé une photo d'énoncé, mais la lecture d'image n'est pas active. Demande-lui gentiment de recopier l'énoncé ou d'indiquer où elle bloque.");
+            parts.push("Photo d'énoncé reçue (lecture d'image non active) : demande brièvement de recopier l'énoncé ou la question.");
         }
 
-        return parts.join('\n');
+        return parts.join('\n\n');
     }
 
     async function sendMessage() {
+        if (isSending) return;
         const text = textInput.value.trim();
         const hasImage = Boolean(selectedPhotoFile);
         if (!text && !hasImage) return;
@@ -342,13 +343,12 @@ RÈGLES ABSOLUES :
                 mediaRecorder = new MediaRecorder(stream);
                 audioChunks = [];
 
-                mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
+                mediaRecorder.ondataavailable = e => {
+                    if (e.data && e.data.size > 0) audioChunks.push(e.data);
+                };
                 mediaRecorder.onstop = async () => {
                     const hasImage = Boolean(selectedPhotoFile);
-                    let userLabel = "🎤 Message vocal envoyé";
-                    if (hasImage) {
-                        userLabel += " + 📷 énoncé";
-                    }
+                    const userLabel = hasImage ? "🎤 Message vocal + 📷 énoncé" : "🎤 Message vocal envoyé";
 
                     const displayedImgUrl = selectedPhotoUrl;
                     selectedPhotoFile = null;
@@ -367,9 +367,9 @@ RÈGLES ABSOLUES :
                 micBtn.classList.add('recording');
                 micBtn.textContent = '⏹️';
             } catch (err) {
-                alert("Impossible d'accéder au micro. Vérifie les autorisations du navigateur.");
+                addMessage("Micro non disponible ou refusé dans le navigateur.", 'bot');
             }
-        } else {
+        } else if (mediaRecorder && mediaRecorder.state !== 'inactive') {
             mediaRecorder.stop();
             isRecording = false;
             micBtn.classList.remove('recording');
@@ -388,12 +388,17 @@ RÈGLES ABSOLUES :
         if (!promptContent) return;
 
         const inputMode = text ? 'text' : (hasAudio && hasImage ? 'audio+image' : (hasAudio ? 'audio' : 'image'));
+        isSending = true;
         showTyping();
+
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 25000);
 
         try {
             const res = await fetch(`${brainbotUrl}/api/assistant-perso/ask`, {
                 method: 'POST',
                 headers: buildBrainBotHeaders(),
+                signal: controller.signal,
                 body: JSON.stringify({
                     prompt: promptContent,
                     system_instruction: SYSTEM_INSTRUCTION,
@@ -401,6 +406,7 @@ RÈGLES ABSOLUES :
                 })
             });
 
+            clearTimeout(timeoutId);
             const data = await res.json().catch(() => ({}));
             removeTyping();
 
@@ -411,17 +417,24 @@ RÈGLES ABSOLUES :
 
             if (res.ok && reply) {
                 addMessage(reply, 'bot');
-                reportEventToBrainBot('homework_help', `Session devoirs traitée (${inputMode}).`, 'ok', {
+                reportEventToBrainBot('homework_help', `Devoirs (${inputMode})`, 'ok', {
                     input_mode: inputMode,
                     provider: data.provider || 'auto'
                 });
             } else {
                 const detail = data && data.detail ? ` (${data.detail})` : '';
-                addMessage(`Oups, petit souci côté BrainBot${detail}. Réessaie !`, 'bot');
+                addMessage(`Petit souci côté BrainBot${detail}. Réessaie dans un instant.`, 'bot');
             }
         } catch (e) {
+            clearTimeout(timeoutId);
             removeTyping();
-            addMessage("Connexion à BrainBot impossible. Vérifie l'URL BrainBot et l'accès CORS.", 'bot');
+            if (e && e.name === 'AbortError') {
+                addMessage("La réponse a mis trop de temps (service en réveil ou occupé). Réessaie !", 'bot');
+            } else {
+                addMessage("Connexion à BrainBot impossible pour le moment.", 'bot');
+            }
+        } finally {
+            isSending = false;
         }
     }
 
@@ -433,7 +446,7 @@ RÈGLES ABSOLUES :
     }
 
     if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('sw.js').catch(() => {});
+        navigator.serviceWorker.register('sw.js', { scope: '/Assistant-Perso/' }).catch(() => {});
     }
 </script>
 </body>
