@@ -10,6 +10,9 @@ on:
         required: false
         default: ""
 
+permissions:
+  contents: read
+
 jobs:
   run-assistant:
     runs-on: ubuntu-latest
@@ -23,7 +26,7 @@ jobs:
           python-version: "3.11"
 
       - name: Installer les dépendances
-        run: pip install flask groq requests
+        run: pip install --upgrade pip && pip install flask groq requests
 
       - name: Exécuter AssistantPerso
         env:
