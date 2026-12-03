@@ -28,7 +28,9 @@ def poll_commands() -> list[dict]:
             timeout=15,
         )
         if resp.status_code == 200:
-            return resp.json().get("commands") or []
+            data = resp.json()
+            if isinstance(data, dict):
+                return data.get("commands") or []
     except Exception as exc:
         print(f"[Avertissement] Poll commandes échoué : {exc}")
     return []
@@ -77,17 +79,24 @@ def run_ci() -> int:
         "Donne un court exercice de méthode en mathématiques niveau 4ème (équations ou fractions) en appliquant tes règles.",
     ).strip()
 
-    completion = groq_client.chat.completions.create(
-        model=model_name,
-        messages=[
-            {"role": "system", "content": SYSTEM_INSTRUCTION},
-            {"role": "user", "content": test_prompt},
-        ],
-        temperature=0.25,
-        max_tokens=220,
-    )
+    try:
+        completion = groq_client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": SYSTEM_INSTRUCTION},
+                {"role": "user", "content": test_prompt},
+            ],
+            temperature=0.25,
+            max_tokens=180,
+        )
+    except Exception as exc:
+        msg = f"Erreur appel Groq ({model_name}) : {exc}"
+        send_report("error", msg, {"model": model_name, "executed_commands": command_names})
+        print(f"[Erreur] {msg}")
+        return 1
 
-    reply = clean_reply(completion.choices[0].message.content or "")
+    raw_content = completion.choices[0].message.content if completion.choices else ""
+    reply = clean_reply(raw_content or "")
     if not reply:
         send_report("warning", "Réponse vide reçue de Groq lors du cycle CI.", {"model": model_name})
         return 1
