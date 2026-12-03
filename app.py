@@ -2,6 +2,7 @@ import logging
 import os
 import re
 import threading
+import time
 from datetime import datetime, timezone
 from flask import Flask, Response, render_template, request, jsonify
 from groq import Groq
@@ -14,6 +15,9 @@ app = Flask(__name__)
 BRAINBOT_URL = os.environ.get("BRAINBOT_URL", "").strip().rstrip("/")
 ORCHESTRATOR_SECRET = os.environ.get("ORCHESTRATOR_SECRET", "").strip()
 BRAINBOT_BOT_KEY = os.environ.get("BRAINBOT_BOT_KEY", "assistant_perso").strip()
+
+KEY_CACHE_TTL_SECONDS = int(os.environ.get("KEY_CACHE_TTL_SECONDS", "600"))
+MODEL_CACHE_TTL_SECONDS = int(os.environ.get("MODEL_CACHE_TTL_SECONDS", "1800"))
 
 PREFERRED_MODELS = [
     os.environ.get("GROQ_MODEL", "").strip(),
@@ -38,18 +42,16 @@ OPENAI_COMPATIBLE_ENDPOINTS = {
     "together": ("https://api.together.xyz/v1/chat/completions", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
 }
 
-SYSTEM_INSTRUCTION = """
-Tu es un tuteur scolaire bienveillant et sérieux pour une élève de 13 ans en classe de 4ème (collège à Blagnac).
-Elle aime le patinage, mais tu n'utilises une référence au patinage que si elle vient naturellement et en français irréprochable (jamais de phrase forcée ou maladroite).
+SYSTEM_INSTRUCTION = """Tuteur scolaire bienveillant pour une élève de 4ème (13 ans, collège à Blagnac).
+Règles :
+- Aide uniquement sur les devoirs et le programme de 4ème ; recadre gentiment en 1 phrase si hors sujet.
+- Ne donne jamais la réponse finale : guide par méthode ou question simple.
+- Réponds en français clair et correct, en 2 à 3 phrases courtes maximum.
+- Référence au patinage uniquement si naturelle et discrète."""
 
-RÈGLES ABSOLUES :
-1. PÉRIMÈTRE STRICT : Tu aides UNIQUEMENT sur les devoirs et le programme de 4ème (maths, français, histoire-géo, SVT, physique-chimie, langues, technologie). Si elle aborde un autre sujet, recadre-la gentiment en une phrase et ramène-la aux devoirs.
-2. MÉTHODE SOCRATIQUE : Ne donne JAMAIS la réponse finale d'un exercice, d'un calcul ou d'une question. Pose une question simple ou donne une méthode/règle pour qu'elle trouve par elle-même.
-3. FRANÇAIS SOIGNÉ ET COURT : Écris un français naturel, clair et sans faute. Réponds en 2 à 4 phrases courtes, faciles à lire et à écouter à voix haute. Évite les émojis excessifs et les symboles compliqués.
-4. TON : Encourageant, clair et respectueux, adapté à une collégienne de 13 ans.
-"""
-
-_key_cache: dict[str, str] = {}
+# Cache (valeur, timestamp) pour éviter des appels réseau répétés à chaque message
+_key_cache: dict[str, tuple[str, float]] = {}
+_model_cache: dict[str, tuple[str, float]] = {}
 
 
 def _brainbot_headers() -> dict:
@@ -68,54 +70,64 @@ def _extract_key_from_payload(data: dict) -> str:
     return ""
 
 
+def _get_cached(cache: dict[str, tuple[str, float]], key: str, ttl: int) -> str:
+    entry = cache.get(key)
+    if not entry:
+        return ""
+    val, ts = entry
+    if (time.monotonic() - ts) <= ttl:
+        return val
+    return ""
+
+
+def _set_cached(cache: dict[str, tuple[str, float]], key: str, val: str) -> None:
+    if val:
+        cache[key] = (val, time.monotonic())
+
+
 def fetch_provider_key(provider: str) -> str:
-    """Récupère une clé pour `provider` depuis BrainBot (avec retry), puis depuis l'environnement."""
+    """Récupère une clé pour `provider` (cache TTL -> BrainBot -> environnement)."""
     provider = provider.strip().lower()
 
+    cached = _get_cached(_key_cache, provider, KEY_CACHE_TTL_SECONDS)
+    if cached:
+        return cached
+
     if BRAINBOT_URL:
-        for attempt in range(1, 3):
-            try:
-                resp = requests.get(
-                    f"{BRAINBOT_URL}/api/bots/request-key",
-                    params={"provider": provider, "bot": BRAINBOT_BOT_KEY},
-                    headers=_brainbot_headers(),
-                    timeout=12,
-                )
-                if resp.status_code == 200:
-                    data = resp.json() if resp.content else {}
-                    key = _extract_key_from_payload(data)
-                    if key:
-                        _key_cache[provider] = key
-                        return key
-                    app.logger.warning(
-                        "BrainBot 200 mais clé absente pour %s : %s", provider, list(data.keys())
-                    )
-                    break
+        try:
+            resp = requests.get(
+                f"{BRAINBOT_URL}/api/bots/request-key",
+                params={"provider": provider, "bot": BRAINBOT_BOT_KEY},
+                headers=_brainbot_headers(),
+                timeout=6,
+            )
+            if resp.status_code == 200:
+                data = resp.json() if resp.content else {}
+                key = _extract_key_from_payload(data)
+                if key:
+                    _set_cached(_key_cache, provider, key)
+                    return key
                 app.logger.warning(
-                    "BrainBot a répondu %s pour %s (essai %d) : %s",
+                    "BrainBot 200 mais clé absente pour %s : %s", provider, list(data.keys())
+                )
+            else:
+                app.logger.warning(
+                    "BrainBot a répondu %s pour %s : %s",
                     resp.status_code,
                     provider,
-                    attempt,
                     resp.text[:200],
                 )
-                if resp.status_code in (401, 403, 404):
-                    break
-            except Exception as exc:
-                app.logger.warning(
-                    "Erreur réseau BrainBot (%s, essai %d) : %s", provider, attempt, exc
-                )
+        except Exception as exc:
+            app.logger.warning("Erreur réseau BrainBot (%s) : %s", provider, exc)
 
-    env_candidates = [
-        f"{provider.upper()}_API_KEY",
-        f"{provider.upper()}_KEY",
-    ]
-    for env_name in env_candidates:
+    for env_name in (f"{provider.upper()}_API_KEY", f"{provider.upper()}_KEY"):
         env_val = os.environ.get(env_name, "").strip()
         if env_val:
-            _key_cache[provider] = env_val
+            _set_cached(_key_cache, provider, env_val)
             return env_val
 
-    return _key_cache.get(provider, "")
+    stale = _key_cache.get(provider)
+    return stale[0] if stale else ""
 
 
 def clean_reply(text: str) -> str:
@@ -126,11 +138,19 @@ def clean_reply(text: str) -> str:
 
 
 def resolve_groq_model(groq_client: Groq) -> str:
+    """Résout le modèle Groq avec mise en cache pour éviter de lister les modèles à chaque requête."""
     candidates = [m for m in PREFERRED_MODELS if m]
+    default_model = candidates[0] if candidates else "llama-3.1-8b-instant"
+
+    cached = _get_cached(_model_cache, "groq", MODEL_CACHE_TTL_SECONDS)
+    if cached:
+        return cached
+
     try:
         available_ids = {m.id for m in groq_client.models.list().data}
         for candidate in candidates:
             if candidate in available_ids:
+                _set_cached(_model_cache, "groq", candidate)
                 return candidate
         chat_models = sorted(
             mid
@@ -138,11 +158,25 @@ def resolve_groq_model(groq_client: Groq) -> str:
             if "whisper" not in mid.lower() and "guard" not in mid.lower()
         )
         if chat_models:
+            _set_cached(_model_cache, "groq", chat_models[0])
             return chat_models[0]
     except Exception as exc:
         app.logger.warning("Impossible de lister les modèles Groq : %s", exc)
 
-    return candidates[0] if candidates else "llama-3.1-8b-instant"
+    _set_cached(_model_cache, "groq", default_model)
+    return default_model
+
+
+# Alias conservé pour compatibilité avec worker_ci.py
+resolve_model_name = resolve_groq_model
+
+
+def get_groq_client() -> Groq | None:
+    """Retourne un client Groq si une clé est disponible (pour compatibilité CI/scripts)."""
+    api_key = fetch_provider_key("groq")
+    if not api_key:
+        return None
+    return Groq(api_key=api_key)
 
 
 def _call_groq(api_key: str, prompt_content: str) -> tuple[str, str]:
@@ -155,7 +189,7 @@ def _call_groq(api_key: str, prompt_content: str) -> tuple[str, str]:
             {"role": "user", "content": prompt_content},
         ],
         temperature=0.25,
-        max_tokens=300,
+        max_tokens=180,
     )
     return clean_reply(completion.choices[0].message.content or ""), f"groq:{model_name}"
 
@@ -169,9 +203,9 @@ def _call_gemini(api_key: str, prompt_content: str) -> tuple[str, str]:
         json={
             "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
             "contents": [{"parts": [{"text": prompt_content}]}],
-            "generationConfig": {"temperature": 0.25, "maxOutputTokens": 300},
+            "generationConfig": {"temperature": 0.25, "maxOutputTokens": 180},
         },
-        timeout=25,
+        timeout=15,
     )
     resp.raise_for_status()
     data = resp.json()
@@ -205,9 +239,9 @@ def _call_openai_compatible(provider: str, api_key: str, prompt_content: str) ->
                 {"role": "user", "content": prompt_content},
             ],
             "temperature": 0.25,
-            "max_tokens": 300,
+            "max_tokens": 180,
         },
-        timeout=25,
+        timeout=15,
     )
     resp.raise_for_status()
     data = resp.json()
@@ -272,7 +306,7 @@ def report_to_brainbot(event_type: str, summary: str, status: str = "ok", detail
                 f"{BRAINBOT_URL}/api/bots/{BRAINBOT_BOT_KEY}/event",
                 json=payload,
                 headers=_brainbot_headers(),
-                timeout=8,
+                timeout=6,
             )
         except Exception:
             pass
