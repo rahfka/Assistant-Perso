@@ -8,7 +8,9 @@ import app as perso
 @pytest.fixture()
 def client():
     perso.app.config["TESTING"] = True
+    perso._rate_hits.clear()
     with perso.app.test_client() as c:
+        c.get("/")  # ouvre la session d'accès exigée par /ask (PR 2)
         yield c
 
 
