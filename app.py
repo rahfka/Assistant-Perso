@@ -1,15 +1,56 @@
 import logging
 import os
 import re
+import secrets
 import threading
 import time
-from datetime import datetime, timezone
-from flask import Flask, Response, render_template, request, jsonify
+from datetime import datetime, timedelta, timezone
+from flask import Flask, Response, render_template, request, jsonify, session
 from groq import Groq
 import requests
 
 logging.basicConfig(level=logging.INFO)
 app = Flask(__name__)
+
+# Session d'accès : ouvrir la page pose un cookie signé ; /ask exige ce
+# cookie. Sans SECRET_KEY, une clé éphémère est générée (les sessions
+# tombent au redémarrage, jamais de valeur connue par défaut).
+_secret_key = os.environ.get("SECRET_KEY", "").strip()
+if not _secret_key:
+    _secret_key = secrets.token_hex(32)
+    logging.warning("SECRET_KEY absente : clé de session éphémère générée.")
+app.secret_key = _secret_key
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "true").strip().lower() == "true",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+    MAX_CONTENT_LENGTH=64 * 1024,
+)
+
+# Garde-fous /ask (PR 2)
+ASK_RATE_LIMIT = int(os.environ.get("ASK_RATE_LIMIT", "30"))
+ASK_RATE_WINDOW_SECONDS = int(os.environ.get("ASK_RATE_WINDOW_SECONDS", "300"))
+ASK_MAX_TEXT_CHARS = int(os.environ.get("ASK_MAX_TEXT_CHARS", "2000"))
+ASK_MAX_HISTORY_CHARS = int(os.environ.get("ASK_MAX_HISTORY_CHARS", "4000"))
+ASK_TIME_BUDGET_SECONDS = float(os.environ.get("ASK_TIME_BUDGET_SECONDS", "30"))
+ASK_MAX_PROVIDER_ATTEMPTS = int(os.environ.get("ASK_MAX_PROVIDER_ATTEMPTS", "3"))
+STALE_KEY_GRACE_SECONDS = int(os.environ.get("STALE_KEY_GRACE_SECONDS", "3600"))
+
+_rate_lock = threading.Lock()
+_rate_hits: dict[str, list[float]] = {}
+
+
+def _rate_limited(ip: str) -> bool:
+    now = time.time()
+    with _rate_lock:
+        hits = [t for t in _rate_hits.get(ip, []) if now - t < ASK_RATE_WINDOW_SECONDS]
+        if len(hits) >= ASK_RATE_LIMIT:
+            _rate_hits[ip] = hits
+            return True
+        hits.append(now)
+        _rate_hits[ip] = hits
+        return False
 
 # Orchestration BrainBot
 BRAINBOT_URL = os.environ.get("BRAINBOT_URL", "").strip().rstrip("/")
@@ -100,7 +141,13 @@ def fetch_provider_key(provider: str) -> str:
     if cached:
         return cached
 
-    if BRAINBOT_URL:
+    if BRAINBOT_URL and not (BRAINBOT_BOT_TOKEN or ORCHESTRATOR_SECRET):
+        # Refus explicite : sans identifiant, on n'appelle pas brainbot
+        # « pour voir » ; repli environnement uniquement.
+        app.logger.warning(
+            "BRAINBOT_URL défini sans token : demande de clé %s ignorée.", provider
+        )
+    elif BRAINBOT_URL:
         try:
             resp = requests.get(
                 f"{BRAINBOT_URL}/api/bots/request-key",
@@ -134,7 +181,12 @@ def fetch_provider_key(provider: str) -> str:
             return env_val
 
     stale = _key_cache.get(provider)
-    return stale[0] if stale else ""
+    if stale and time.monotonic() - stale[1] <= KEY_CACHE_TTL_SECONDS + STALE_KEY_GRACE_SECONDS:
+        return stale[0]
+    if stale:
+        # Clé trop ancienne (révocation possible côté brainbot) : on l'oublie.
+        _key_cache.pop(provider, None)
+    return ""
 
 
 def clean_reply(text: str) -> str:
@@ -186,8 +238,8 @@ def get_groq_client() -> Groq | None:
     return Groq(api_key=api_key)
 
 
-def _call_groq(api_key: str, prompt_content: str) -> tuple[str, str]:
-    client = Groq(api_key=api_key)
+def _call_groq(api_key: str, prompt_content: str, timeout: float = 15.0) -> tuple[str, str]:
+    client = Groq(api_key=api_key, timeout=timeout)
     model_name = resolve_groq_model(client)
     completion = client.chat.completions.create(
         model=model_name,
@@ -201,18 +253,19 @@ def _call_groq(api_key: str, prompt_content: str) -> tuple[str, str]:
     return clean_reply(completion.choices[0].message.content or ""), f"groq:{model_name}"
 
 
-def _call_gemini(api_key: str, prompt_content: str) -> tuple[str, str]:
+def _call_gemini(api_key: str, prompt_content: str, timeout: float = 15.0) -> tuple[str, str]:
     model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     resp = requests.post(
         url,
-        params={"key": api_key},
+        # Clé en en-tête, jamais en URL (les URL finissent dans les logs).
+        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
         json={
             "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
             "contents": [{"parts": [{"text": prompt_content}]}],
             "generationConfig": {"temperature": 0.25, "maxOutputTokens": 180},
         },
-        timeout=15,
+        timeout=timeout,
     )
     resp.raise_for_status()
     data = resp.json()
@@ -225,7 +278,9 @@ def _call_gemini(api_key: str, prompt_content: str) -> tuple[str, str]:
     return clean_reply(text), f"gemini:{model}"
 
 
-def _call_openai_compatible(provider: str, api_key: str, prompt_content: str) -> tuple[str, str]:
+def _call_openai_compatible(
+    provider: str, api_key: str, prompt_content: str, timeout: float = 15.0
+) -> tuple[str, str]:
     endpoint, default_model = OPENAI_COMPATIBLE_ENDPOINTS[provider]
     model = os.environ.get(f"{provider.upper()}_MODEL", default_model).strip() or default_model
     headers = {
@@ -248,7 +303,7 @@ def _call_openai_compatible(provider: str, api_key: str, prompt_content: str) ->
             "temperature": 0.25,
             "max_tokens": 180,
         },
-        timeout=15,
+        timeout=timeout,
     )
     resp.raise_for_status()
     data = resp.json()
@@ -260,20 +315,32 @@ def generate_tutor_reply(prompt_content: str) -> tuple[str, str, list[str]]:
     """Essaie les fournisseurs configurés dans l'ordre jusqu'à obtenir une réponse valide."""
     errors: list[str] = []
     found_any_key = False
+    attempts = 0
+    deadline = time.time() + ASK_TIME_BUDGET_SECONDS
 
     for provider in PROVIDER_ORDER:
+        if attempts >= ASK_MAX_PROVIDER_ATTEMPTS:
+            break
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            errors.append("budget de temps dépassé")
+            break
         api_key = fetch_provider_key(provider)
         if not api_key:
             continue
         found_any_key = True
+        attempts += 1
+        timeout = max(1.0, min(15.0, deadline - time.time()))
 
         try:
             if provider == "groq":
-                reply, used_model = _call_groq(api_key, prompt_content)
+                reply, used_model = _call_groq(api_key, prompt_content, timeout=timeout)
             elif provider == "gemini":
-                reply, used_model = _call_gemini(api_key, prompt_content)
+                reply, used_model = _call_gemini(api_key, prompt_content, timeout=timeout)
             elif provider in OPENAI_COMPATIBLE_ENDPOINTS:
-                reply, used_model = _call_openai_compatible(provider, api_key, prompt_content)
+                reply, used_model = _call_openai_compatible(
+                    provider, api_key, prompt_content, timeout=timeout
+                )
             else:
                 continue
 
@@ -328,6 +395,8 @@ def health():
 
 @app.route("/")
 def index():
+    session.permanent = True
+    session["acces"] = True
     return render_template("index.html")
 
 
@@ -343,11 +412,20 @@ def sw():
 
 @app.route("/ask", methods=["POST"])
 def ask():
+    if not session.get("acces"):
+        return jsonify({"error": "Accès refusé"}), 401
+    if _rate_limited(request.remote_addr or "inconnue"):
+        return jsonify({"error": "Trop de demandes, réessaie dans quelques minutes."}), 429
     try:
         history = request.form.get("history", "").strip()
         user_text = request.form.get("text", "").strip()
+        if len(user_text) > ASK_MAX_TEXT_CHARS or len(history) > ASK_MAX_HISTORY_CHARS:
+            return jsonify({"error": "Message trop long"}), 413
         audio_file = request.files.get("audio")
         image_file = request.files.get("image")
+        if (audio_file and audio_file.filename) or (image_file and image_file.filename):
+            # Aucun fichier n'est traité : refus explicite plutôt qu'acceptation silencieuse.
+            return jsonify({"error": "Fichiers non pris en charge"}), 400
         # Le front signale photo/vocal sans envoyer les fichiers (ils ne
         # quittent pas l'appareil) : les drapeaux suffisent au cadrage.
         has_audio = bool(audio_file) or request.form.get("has_audio") == "1"
@@ -396,9 +474,11 @@ def ask():
         return jsonify({"reply": reply_text, "provider": model_used})
 
     except Exception as e:
+        # Détail dans les logs serveur uniquement ; le navigateur reçoit un
+        # message générique, brainbot seulement le type d'erreur.
         app.logger.exception("Erreur lors de l'appel à /ask")
-        report_to_brainbot("ask_error", f"Erreur sur /ask : {e}", status="error")
-        return jsonify({"error": f"Erreur technique : {str(e)}"}), 500
+        report_to_brainbot("ask_error", f"Erreur sur /ask ({type(e).__name__})", status="error")
+        return jsonify({"error": "Erreur technique, réessaie dans un instant."}), 500
 
 
 if __name__ == "__main__":
