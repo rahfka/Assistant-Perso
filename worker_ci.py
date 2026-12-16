@@ -10,30 +10,16 @@ ORCHESTRATOR_SECRET = os.environ.get("ORCHESTRATOR_SECRET", "").strip()
 BRAINBOT_BOT_KEY = os.environ.get("BRAINBOT_BOT_KEY", "assistant_perso").strip()
 
 
+BRAINBOT_BOT_TOKEN = os.environ.get("BRAINBOT_BOT_TOKEN", "").strip()
+
+
 def _headers() -> dict[str, str]:
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if ORCHESTRATOR_SECRET:
-        headers["Authorization"] = f"Bearer {ORCHESTRATOR_SECRET}"
-        headers["X-Orchestrator-Secret"] = ORCHESTRATOR_SECRET
+    token = BRAINBOT_BOT_TOKEN or ORCHESTRATOR_SECRET
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        headers["X-Orchestrator-Secret"] = token
     return headers
-
-
-def poll_commands() -> list[dict]:
-    if not BRAINBOT_URL:
-        return []
-    try:
-        resp = requests.get(
-            f"{BRAINBOT_URL}/api/bots/{BRAINBOT_BOT_KEY}/commands",
-            headers=_headers(),
-            timeout=15,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            if isinstance(data, dict):
-                return data.get("commands") or []
-    except Exception as exc:
-        print(f"[Avertissement] Poll commandes échoué : {exc}")
-    return []
 
 
 def send_report(status: str, summary: str, details: dict | None = None) -> None:
@@ -63,13 +49,10 @@ def send_report(status: str, summary: str, details: dict | None = None) -> None:
 
 
 def run_ci() -> int:
-    commands = poll_commands()
-    command_names = [str(c.get("command", "")).strip() for c in commands if isinstance(c, dict)]
-
     groq_client = get_groq_client()
     if groq_client is None:
         msg = "Clé Groq indisponible (ni via BrainBot ni via GROQ_API_KEY)."
-        send_report("error", msg, {"executed_commands": command_names})
+        send_report("error", msg)
         print(f"[Erreur] {msg}")
         return 1
 
@@ -91,7 +74,7 @@ def run_ci() -> int:
         )
     except Exception as exc:
         msg = f"Erreur appel Groq ({model_name}) : {exc}"
-        send_report("error", msg, {"model": model_name, "executed_commands": command_names})
+        send_report("error", msg, {"model": model_name})
         print(f"[Erreur] {msg}")
         return 1
 
@@ -106,7 +89,6 @@ def run_ci() -> int:
         f"AssistantPerso CI OK (modèle {model_name}) : {reply[:140]}",
         {
             "model": model_name,
-            "executed_commands": command_names,
             "sample_reply": reply,
         },
     )
