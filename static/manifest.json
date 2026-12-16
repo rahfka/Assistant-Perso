@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "Coach GPT+++",
-  "short_name": "Coach",
+  "name": "Assistant Perso — aide aux devoirs",
+  "short_name": "Devoirs",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
@@ -9,9 +9,10 @@
   "theme_color": "#0f172a",
   "icons": [
     {
-      "src": "https://cdn-icons-png.flaticon.com/512/3135/3135715.png",
-      "sizes": "512x512",
-      "type": "image/png"
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
     }
   ]
 }
