@@ -181,7 +181,7 @@ def fetch_provider_key(provider: str) -> str:
             return env_val
 
     stale = _key_cache.get(provider)
-    if stale and time.time() - stale[1] <= KEY_CACHE_TTL_SECONDS + STALE_KEY_GRACE_SECONDS:
+    if stale and time.monotonic() - stale[1] <= KEY_CACHE_TTL_SECONDS + STALE_KEY_GRACE_SECONDS:
         return stale[0]
     if stale:
         # Clé trop ancienne (révocation possible côté brainbot) : on l'oublie.

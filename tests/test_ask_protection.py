@@ -93,14 +93,14 @@ def test_gemini_cle_en_entete(monkeypatch):
 
 def test_cle_perimee_oubliee(monkeypatch):
     monkeypatch.setattr(perso, "BRAINBOT_URL", "")
-    perso._key_cache["groq"] = ("vieille-cle", time.time() - 100_000)
+    perso._key_cache["groq"] = ("vieille-cle", time.monotonic() - 100_000)
     assert perso.fetch_provider_key("groq") == ""
     assert "groq" not in perso._key_cache
 
 
 def test_cle_perimee_recente_toleree(monkeypatch):
     monkeypatch.setattr(perso, "BRAINBOT_URL", "")
-    perso._key_cache["groq"] = ("cle-recente", time.time() - 700)
+    perso._key_cache["groq"] = ("cle-recente", time.monotonic() - 700)
     assert perso.fetch_provider_key("groq") == "cle-recente"
     perso._key_cache.pop("groq", None)
 
