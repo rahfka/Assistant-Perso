@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>GPT+++ ⛸️</title>
-    <link rel="manifest" href="manifest.json">
+    <link rel="manifest" href="/manifest.json">
     <meta name="theme-color" content="#0f172a">
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -112,17 +112,9 @@
 </div>
 
 <script>
-    const DEFAULT_BRAINBOT_URL = 'https://brainbot-4wcm.onrender.com';
-    const BRAINBOT_BOT_KEY = 'assistant_perso';
-
-    // Prompt adapté aux fautes naturelles d'une collégienne de 13 ans (4ème)
-    const SYSTEM_INSTRUCTION = `Tuteur scolaire bienveillant pour une élève de 13 ans en classe de 4ème (collège à Blagnac).
-Règles :
-- Comprends naturellement les fautes d'orthographe, mots collés, abréviations ou fautes de frappe (ex: "t'esla" = "tu es là", "fraciton" = "fraction"). Ne lui fais JAMAIS de remarque ou de correction sur ses fautes, sauf si elle te demande explicitement de l'aide en orthographe ou dictée.
-- Aide uniquement sur les devoirs et le programme de 4ème ; recadre gentiment en 1 phrase si hors sujet.
-- Ne donne jamais la réponse finale : guide par méthode ou question simple.
-- Réponds en français clair et correct, en 2 à 3 phrases courtes maximum.
-- Référence au patinage uniquement si naturelle et discrète.`;
+    // Architecture unique : le navigateur ne parle qu'à ce serveur (/ask).
+    // Aucun secret, aucune URL brainbot, aucun prompt système côté client :
+    // le serveur détient le token brainbot et construit le prompt.
 
     const chatBox = document.getElementById('chat-box');
     const textInput = document.getElementById('text-input');
@@ -140,66 +132,6 @@ Règles :
     let isRecording = false;
     let autoSpeak = true;
     let isSending = false;
-
-    function getBrainBotUrl() {
-        const params = new URLSearchParams(window.location.search);
-        const fromUrl = (params.get('brainbot') || '').trim();
-        const fromStorage = (localStorage.getItem('brainbot_url') || '').trim();
-        const base = fromUrl || fromStorage || DEFAULT_BRAINBOT_URL.trim();
-        if (fromUrl) {
-            try { localStorage.setItem('brainbot_url', fromUrl); } catch (_) {}
-        }
-        if (!base || base === 'TON_URL_BRAINBOT' || base.includes('<ton-service-brainbot>')) return '';
-        return base.replace(/\/+$/, '');
-    }
-
-    function getOrchestratorSecret() {
-        const params = new URLSearchParams(window.location.search);
-        const fromUrl = (params.get('secret') || params.get('token') || '').trim();
-        if (fromUrl) {
-            try { localStorage.setItem('brainbot_secret', fromUrl); } catch (_) {}
-            return fromUrl;
-        }
-        try {
-            return (localStorage.getItem('brainbot_secret') || '').trim();
-        } catch (_) {
-            return '';
-        }
-    }
-
-    function buildBrainBotHeaders() {
-        const headers = {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
-        };
-        const secret = getOrchestratorSecret();
-        if (secret) {
-            headers['X-Orchestrator-Secret'] = secret;
-            headers['X-Brain-Token'] = secret;
-            headers['Authorization'] = `Bearer ${secret}`;
-        }
-        return headers;
-    }
-
-    function reportEventToBrainBot(eventType, summary, status = 'ok', details = {}) {
-        const brainbotUrl = getBrainBotUrl();
-        if (!brainbotUrl) return;
-
-        fetch(`${brainbotUrl}/api/bots/${encodeURIComponent(BRAINBOT_BOT_KEY)}/event`, {
-            method: 'POST',
-            headers: buildBrainBotHeaders(),
-            keepalive: true,
-            body: JSON.stringify({
-                bot: BRAINBOT_BOT_KEY,
-                status,
-                type: eventType,
-                summary,
-                message: summary,
-                details,
-                timestamp: new Date().toISOString()
-            })
-        }).catch(() => {});
-    }
 
     function cleanTextForSpeech(text) {
         return text
@@ -334,7 +266,7 @@ Règles :
         photoPreviewBar.classList.remove('visible');
 
         addMessage(text, 'user', displayedImgUrl);
-        await sendToBrainBot({ text, hasAudio: false, hasImage });
+        await sendToServer({ text, hasAudio: false, hasImage });
     }
 
     async function toggleRecording() {
@@ -358,7 +290,7 @@ Règles :
                     photoPreviewBar.classList.remove('visible');
 
                     addMessage(userLabel, 'user', displayedImgUrl);
-                    await sendToBrainBot({ text: '', hasAudio: true, hasImage });
+                    await sendToServer({ text: '', hasAudio: true, hasImage });
 
                     stream.getTracks().forEach(track => track.stop());
                 };
@@ -378,17 +310,10 @@ Règles :
         }
     }
 
-    async function sendToBrainBot({ text, hasAudio, hasImage }) {
-        const brainbotUrl = getBrainBotUrl();
-        if (!brainbotUrl) {
-            addMessage("URL BrainBot non configurée.", 'bot');
-            return;
-        }
-
+    async function sendToServer({ text, hasAudio, hasImage }) {
         const promptContent = buildPromptContent({ text, hasAudio, hasImage });
         if (!promptContent) return;
 
-        const inputMode = text ? 'text' : (hasAudio && hasImage ? 'audio+image' : (hasAudio ? 'audio' : 'image'));
         isSending = true;
         showTyping();
 
@@ -396,43 +321,39 @@ Règles :
         const timeoutId = setTimeout(() => controller.abort(), 45000);
 
         try {
-            const res = await fetch(`${brainbotUrl}/api/assistant-perso/ask`, {
+            const form = new FormData();
+            form.append('text', text || '');
+            form.append('history', conversationHistory.join('\n'));
+            form.append('has_audio', hasAudio ? '1' : '0');
+            form.append('has_image', hasImage ? '1' : '0');
+
+            const res = await fetch('/ask', {
                 method: 'POST',
-                headers: buildBrainBotHeaders(),
                 signal: controller.signal,
-                body: JSON.stringify({
-                    prompt: promptContent,
-                    system_instruction: SYSTEM_INSTRUCTION,
-                    provider: 'auto'
-                })
+                body: form
             });
 
             clearTimeout(timeoutId);
             const data = await res.json().catch(() => ({}));
             removeTyping();
 
-            const reply = String(data.response || data.reply || '')
+            const reply = String(data.reply || data.response || '')
                 .replace(/[ \t]+/g, ' ')
                 .replace(/\n{3,}/g, '\n\n')
                 .trim();
 
             if (res.ok && reply) {
                 addMessage(reply, 'bot');
-                reportEventToBrainBot('homework_help', `Devoirs (${inputMode})`, 'ok', {
-                    input_mode: inputMode,
-                    provider: data.provider || 'auto'
-                });
             } else {
-                const detail = data && data.detail ? ` (${data.detail})` : '';
-                addMessage(`Petit souci côté BrainBot${detail}. Réessaie dans un instant.`, 'bot');
+                addMessage("Petit souci côté serveur. Réessaie dans un instant.", 'bot');
             }
         } catch (e) {
             clearTimeout(timeoutId);
             removeTyping();
             if (e && e.name === 'AbortError') {
-                addMessage("BrainBot met du temps à répondre (réveil en cours). Réessaie dans quelques secondes !", 'bot');
+                addMessage("Le serveur met du temps à répondre (réveil en cours). Réessaie dans quelques secondes !", 'bot');
             } else {
-                addMessage("Connexion à BrainBot impossible pour le moment.", 'bot');
+                addMessage("Connexion au serveur impossible pour le moment.", 'bot');
             }
         } finally {
             isSending = false;
@@ -447,7 +368,7 @@ Règles :
     }
 
     if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('sw.js', { scope: '/Assistant-Perso/' }).catch(() => {});
+        navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
     }
 </script>
 </body>

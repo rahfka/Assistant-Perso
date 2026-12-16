@@ -1,6 +1,6 @@
-const CACHE_NAME = 'assistant-perso-v4';
-const BASE_PATH = '/Assistant-Perso/';
-const INDEX_PATH = '/Assistant-Perso/index.html';
+const CACHE_NAME = 'assistant-perso-v5';
+const BASE_PATH = '/';
+const INDEX_PATH = '/';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

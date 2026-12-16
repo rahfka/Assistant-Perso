@@ -55,11 +55,17 @@ _key_cache: dict[str, tuple[str, float]] = {}
 _model_cache: dict[str, tuple[str, float]] = {}
 
 
+# Token per-bot brainbot (PR brainbot n°2) : le serveur est le seul
+# détenteur d'identifiants ; le navigateur n'en reçoit aucun.
+BRAINBOT_BOT_TOKEN = os.environ.get("BRAINBOT_BOT_TOKEN", "").strip()
+
+
 def _brainbot_headers() -> dict:
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if ORCHESTRATOR_SECRET:
-        headers["Authorization"] = f"Bearer {ORCHESTRATOR_SECRET}"
-        headers["X-Orchestrator-Secret"] = ORCHESTRATOR_SECRET
+    token = BRAINBOT_BOT_TOKEN or ORCHESTRATOR_SECRET
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        headers["X-Orchestrator-Secret"] = token
     return headers
 
 
@@ -342,6 +348,10 @@ def ask():
         user_text = request.form.get("text", "").strip()
         audio_file = request.files.get("audio")
         image_file = request.files.get("image")
+        # Le front signale photo/vocal sans envoyer les fichiers (ils ne
+        # quittent pas l'appareil) : les drapeaux suffisent au cadrage.
+        has_audio = bool(audio_file) or request.form.get("has_audio") == "1"
+        has_image = bool(image_file) or request.form.get("has_image") == "1"
 
         parts = []
         input_mode = "text"
@@ -350,17 +360,17 @@ def ask():
 
         if user_text:
             parts.append(user_text)
-        elif audio_file and image_file:
+        elif has_audio and has_image:
             input_mode = "audio+image"
             parts.append(
                 "L'élève a envoyé un message vocal et une photo d'énoncé, mais l'analyse directe de fichier n'est pas active. Demande-lui gentiment de recopier l'énoncé et sa question."
             )
-        elif audio_file:
+        elif has_audio:
             input_mode = "audio"
             parts.append(
                 "L'élève a envoyé un message vocal, mais la transcription audio n'est pas active. Demande-lui gentiment d'écrire sa question en quelques mots."
             )
-        elif image_file:
+        elif has_image:
             input_mode = "image"
             parts.append(
                 "L'élève a envoyé une photo d'énoncé, mais la lecture d'image n'est pas active. Demande-lui gentiment de recopier l'énoncé ou d'indiquer où elle bloque."
